@@ -23,15 +23,29 @@
 
 namespace recam {
 
+constexpr int32_t kNv21 = 0x11; // HAL_PIXEL_FORMAT_YCrCb_420_SP
+
 // UBWC has its own converter; it must never reach the linear CPU-write path.
 bool framehook_format_supported(int32_t f)
 {
-    if (f == 0x23 || f == 0x32315659 || f == kQcomNv12Ubwc)
+    if (f == kNv21 || f == 0x23 || f == 0x32315659 || f == kQcomNv12Ubwc)
         return true;
     return f == 0x22 && bufferlock_have_ycbcr();  // IMPLEMENTATION_DEFINED
 }
 
 namespace {
+
+// Trust the driver-reported planes, not offsets inferred from width or stride.
+// NV21 stores interleaved VU samples, with Cb one byte after Cr.
+bool verified_nv21_layout(const FrameTarget& t)
+{
+    const auto cb = reinterpret_cast<uintptr_t>(t.cb.data);
+    const auto cr = reinterpret_cast<uintptr_t>(t.cr.data);
+    return t.y.pixelStride == 1 && t.cb.pixelStride == 2 && t.cr.pixelStride == 2 &&
+           t.cb.rowStride == t.cr.rowStride && t.cr.rowStride >= t.width &&
+           reinterpret_cast<uintptr_t>(t.y.data) != cr &&
+           cb > cr && cb - cr == 1;
+}
 
 // --- camera service LP64 structure offsets --------------------------------------
 
@@ -170,7 +184,7 @@ const char* fmt_name(int32_t f)
         case 0x00000025: return "RAW10";
         case 0x00000026: return "RAW12";
         case 0x32315659: return "YV12";
-        case 0x00000011: return "YCrCb_420_SP";
+        case kNv21:       return "NV21";
         case 0x00000001: return "RGBA_8888";
         case 0x7fa30c06: return "QCOM_NV12_UBWC";
         default:         return "?";
@@ -291,7 +305,7 @@ extern "C" int64_t recam_on_return_buffer(void* thiz, const void* buffer,
                 // Bars are the fallback, so an un-fed hook is still visibly live.
                 FrameSource* used = nullptr;
                 bool filled = false;
-                if (!t.valid()) {
+                if (!t.valid() || (afmt == kNv21 && !verified_nv21_layout(t))) {
                     skip = "invalid plane layout";
                     if (log_stream(thiz, skip, aw, ah, afmt, &t))
                         LOGW("layout rejected stream=%p %dx%d fmt=0x%x via %s: "
