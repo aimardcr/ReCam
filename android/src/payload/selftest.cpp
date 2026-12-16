@@ -59,15 +59,18 @@ extern "C" int recam_test_handler(int x)
 }
 
 // A prologue the hook must accept.
-void test_hookable(const char* name, TestFn fn, uint32_t expectPatchOffset)
+void test_hookable(const char* name, TestFn fn, uint32_t expectPatchOffset,
+                   bool pacEntry = false)
 {
     LOGI("[hook] %s", name);
 
     const int before = fn(5);
     check(before == 6, "original returns x+1 before hooking");
 
-    uint8_t orig[16];
-    memcpy(orig, reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(fn) + expectPatchOffset), 16);
+    const size_t patchLen = pacEntry ? 20 : 16;
+    uint8_t orig[20];
+    memcpy(orig, reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(fn) + expectPatchOffset),
+           patchLen);
 
     InlineHook h;
     g_hits = 0;
@@ -80,6 +83,7 @@ void test_hookable(const char* name, TestFn fn, uint32_t expectPatchOffset)
     g_tramp = h.trampoline;
 
     check(h.patchOffset == expectPatchOffset, "patch offset is as expected");
+    check(h.patchLen == patchLen, "patch length is as expected");
 
     // With BTI, the landing pad must still be the first instruction at the entry.
     if (expectPatchOffset == 4) {
@@ -87,6 +91,17 @@ void test_hookable(const char* name, TestFn fn, uint32_t expectPatchOffset)
         check((first & 0xFFFFFF1Fu) == 0xD503241Fu,
               "BTI landing pad survived the patch");
     }
+    if (pacEntry) {
+        check(*reinterpret_cast<uint32_t*>(fn) == 0xD503245F,
+              "PAC entry replaced with BTI c");
+        check(*reinterpret_cast<uint32_t*>(g_tramp) == 0xD503233F,
+              "original PAC instruction starts the trampoline");
+    }
+#if defined(__aarch64__)
+    check(*reinterpret_cast<uint32_t*>(g_tramp + 16 + (pacEntry ? 4 : 0) + 4) ==
+              0xD65F0200,
+          "trampoline resumes with RET X16 for a BTI-guarded body");
+#endif
 
     const int hooked = fn(5);
     check(g_hits == 1, "handler ran exactly once");
@@ -96,7 +111,8 @@ void test_hookable(const char* name, TestFn fn, uint32_t expectPatchOffset)
     check(r == HookResult::Ok, "hook_remove succeeded", hook_result_str(r));
 
     const bool restored = memcmp(
-        orig, reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(fn) + expectPatchOffset), 16) == 0;
+        orig, reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(fn) + expectPatchOffset),
+        patchLen) == 0;
     check(restored, "original bytes restored exactly");
 
     g_hits = 0;
@@ -579,7 +595,11 @@ int selftest_run()
 
     test_hookable("plain prologue",        recam_test_plain, 0);
     test_hookable("BTI landing pad",       recam_test_bti,   4);
+#if defined(__aarch64__)
+    test_hookable("PACIASP prologue",      recam_test_pac,   0, true);
+#else
     test_hookable("PACIASP prologue",      recam_test_pac,   0);
+#endif
     test_refused ("ADRP in prologue",      recam_test_adrp);
     test_refused ("LDR literal in prologue", recam_test_ldrlit);
 
