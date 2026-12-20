@@ -21,11 +21,15 @@ namespace {
 // x16 is the intra-procedure scratch register, free at a call boundary.
 constexpr uint32_t kLdrX16 = 0x58000050;  // LDR X16, #8
 constexpr uint32_t kBrX16  = 0xD61F0200;  // BR  X16
+constexpr uint32_t kRetX16 = 0xD65F0200;  // RET X16 (no BTI landing pad required)
+constexpr uint32_t kBtiC   = 0xD503245F;  // BTI c
+constexpr uint32_t kPaciasp = 0xD503233F;
+constexpr uint32_t kPacibsp = 0xD503237F;
 constexpr size_t   kJumpLen = 16;         // 4 + 4 + 8
 
-void write_abs_jump(uint8_t* dst, uintptr_t destAddr)
+void write_abs_jump(uint8_t* dst, uintptr_t destAddr, bool intoFunctionBody = false)
 {
-    uint32_t insns[2] = { kLdrX16, kBrX16 };
+    uint32_t insns[2] = { kLdrX16, intoFunctionBody ? kRetX16 : kBrX16 };
     memcpy(dst, insns, sizeof(insns));
     uint64_t d = destAddr;
     memcpy(dst + 8, &d, sizeof(d));
@@ -134,9 +138,11 @@ HookResult hook_install(uintptr_t target, void* replacement, InlineHook* h)
         if (h->target != target ||
             !verify_text(target + h->patchOffset, h->saved, h->patchLen))
             return HookResult::BadArgs;
-        uint8_t patch[sizeof(h->saved)];
-        memset(patch, 0x90, sizeof(patch));
-        write_abs_jump(patch, reinterpret_cast<uintptr_t>(replacement));
+        const bool pacEntry = h->patchOffset == 0 && h->patchLen == kJumpLen + 4;
+        uint8_t patch[kJumpLen + 4];
+        if (pacEntry) memcpy(patch, &kBtiC, 4);
+        write_abs_jump(patch + (pacEntry ? 4 : 0),
+                       reinterpret_cast<uintptr_t>(replacement));
         if (!patch_text(target + h->patchOffset, patch, h->patchLen))
             return HookResult::TextWriteFailed;
         h->installed = true;
@@ -145,11 +151,19 @@ HookResult hook_install(uintptr_t target, void* replacement, InlineHook* h)
 
     const uint32_t* code = reinterpret_cast<const uint32_t*>(target);
 
-    // A BTI landing pad must stay at the entry; patch after it.
+    // A BTI landing pad must stay at the entry. PACIASP/PACIBSP can also
+    // serve as landing pads, but executing one before the detour would sign
+    // the caller's LR. Replace it with BTI c and execute the original PAC
+    // instruction only in the trampoline when calling the original body.
     uint32_t patchOff = 0;
+    const bool pacEntry = code[0] == kPaciasp || code[0] == kPacibsp;
     if (is_bti(code[0])) {
         patchOff = 4;
         LOGI("hook: BTI landing pad at entry (0x%08x) - preserving it, patching at +4",
+             code[0]);
+    } else if (pacEntry) {
+        patchOff = 4;
+        LOGI("hook: PAC landing pad at entry (0x%08x) - replacing with BTI c",
              code[0]);
     }
 
@@ -165,13 +179,17 @@ HookResult hook_install(uintptr_t target, void* replacement, InlineHook* h)
     }
 
     // Trampoline: the relocated prologue, then an absolute jump back past the patch.
-    const size_t trampLen = kJumpLen * 2;
+    const size_t trampLen = kJumpLen * 2 + (pacEntry ? 4 : 0);
     void* tramp = tramp_alloc(trampLen);
     if (!tramp) return HookResult::TrampolineAllocFailed;
 
-    uint8_t staging[kJumpLen * 2];
-    memcpy(staging, reloc, kJumpLen);                                 // 4 original insns
-    write_abs_jump(staging + kJumpLen, target + patchOff + kJumpLen); // back to the body
+    uint8_t staging[kJumpLen * 2 + 4];
+    if (pacEntry) memcpy(staging, code, 4);
+    memcpy(staging + (pacEntry ? 4 : 0), reloc, kJumpLen);
+    // The resume address is inside a BTI-guarded function, so BR would fault.
+    // RET X16 reaches it without changing LR or requiring a landing pad.
+    write_abs_jump(staging + (pacEntry ? 4 : 0) + kJumpLen,
+                   target + patchOff + kJumpLen, true);
 
     if (!tramp_write(tramp, staging, trampLen)) {
         LOGE("hook: could not write the trampoline.");
@@ -179,20 +197,24 @@ HookResult hook_install(uintptr_t target, void* replacement, InlineHook* h)
     }
 
     // Save what we are about to overwrite, so removal is exact.
-    memcpy(h->saved, reinterpret_cast<void*>(target + patchOff), kJumpLen);
+    const uint32_t writeOff = pacEntry ? 0 : patchOff;
+    const uint32_t writeLen = kJumpLen + (pacEntry ? 4 : 0);
+    memcpy(h->saved, reinterpret_cast<void*>(target + writeOff), writeLen);
 
-    uint8_t jump[kJumpLen];
-    write_abs_jump(jump, reinterpret_cast<uintptr_t>(replacement));
+    uint8_t jump[kJumpLen + 4];
+    if (pacEntry) memcpy(jump, &kBtiC, 4);
+    write_abs_jump(jump + (pacEntry ? 4 : 0),
+                   reinterpret_cast<uintptr_t>(replacement));
 
-    if (!patch_text(target + patchOff, jump, kJumpLen)) {
+    if (!patch_text(target + writeOff, jump, writeLen)) {
         LOGE("hook: could not write the jump into the target's text.");
         return HookResult::TextWriteFailed;
     }
 
     h->target      = target;
     h->trampoline  = reinterpret_cast<uintptr_t>(tramp);
-    h->patchOffset = patchOff;
-    h->patchLen    = kJumpLen;
+    h->patchOffset = writeOff;
+    h->patchLen    = writeLen;
     h->installed   = true;
 
     LOGI("hook: installed at %p (+%u), trampoline %p",

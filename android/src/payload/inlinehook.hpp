@@ -20,8 +20,8 @@ const char* hook_result_str(HookResult r);
 struct InlineHook {
     uintptr_t target      = 0;   // function entry
     uintptr_t trampoline  = 0;   // call this to reach the original
-    uint32_t  patchOffset = 0;   // 0, or 4 when a BTI landing pad is preserved
-    uint32_t  patchLen    = 0;   // bytes overwritten at target + patchOffset
+    uint32_t  patchOffset = 0;   // 4 only when an existing BTI landing pad is preserved
+    uint32_t  patchLen    = 0;   // 16 bytes, or 20 for a PAC entry replaced with BTI
     uint8_t   saved[32]   = {};  // original bytes, for removal
     bool      installed   = false;
 };
