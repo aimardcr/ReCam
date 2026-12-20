@@ -21,6 +21,10 @@ using PFN_getHardwareBuffer = AHardwareBuffer* (*)(void*);
 using PFN_lockPlanes        = int (*)(AHardwareBuffer*, uint64_t, int32_t,
                                       const ARect*, AHardwareBuffer_Planes*);
 using PFN_unlock            = int (*)(AHardwareBuffer*, int32_t*);
+using PFN_lock = int (*)(AHardwareBuffer*, uint64_t, int32_t, const ARect*, void**);
+using PFN_describe = void (*)(const AHardwareBuffer*, AHardwareBuffer_Desc*);
+PFN_lock g_lockBlob = nullptr;
+PFN_describe g_describe = nullptr;
 
 // system/core/libsystem/include/system/graphics.h, android16-release.
 struct AndroidYCbCr {
@@ -41,6 +45,7 @@ using PFN_lockAsyncYCbCr = int32_t (*)(void* thiz, const void* handle, uint32_t 
                                        const MapperRect* bounds, AndroidYCbCr* out,
                                        int fenceFd);
 using PFN_mapperUnlock   = int32_t (*)(void* thiz, const void* handle, void* outFence);
+using PFN_mapperUnlockSync = int32_t (*)(void* thiz, const void* handle);
 
 PFN_getHardwareBuffer g_getHwb    = nullptr;
 PFN_lockPlanes        g_lockPlanes = nullptr;
@@ -51,10 +56,18 @@ bool                  g_ok         = false;
 void**             g_gbmSlot      = nullptr;  // &Singleton<GraphicBufferMapper>::sInstance
 PFN_lockAsyncYCbCr g_lockYCbCr    = nullptr;
 PFN_mapperUnlock   g_mapperUnlock = nullptr;
+PFN_mapperUnlockSync g_mapperUnlockSync = nullptr;
 bool               g_ycbcrOk      = false;
 
 // 3 << 4, the value BufferUsage and GRALLOC_USAGE_SW_WRITE_OFTEN both use.
 constexpr uint32_t kCpuWriteUsage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+
+int32_t mapper_unlock(void* mapper, const void* handle)
+{
+    // Both variants wait for completion and close the mapper's release fence.
+    if (g_mapperUnlock) return g_mapperUnlock(mapper, handle, nullptr);
+    return g_mapperUnlockSync(mapper, handle);
+}
 
 }  // namespace
 
@@ -70,6 +83,8 @@ bool bufferlock_init()
     g_unlock = reinterpret_cast<PFN_unlock>(
         dlsym(RTLD_DEFAULT, "AHardwareBuffer_unlock"));
 
+    g_lockBlob = reinterpret_cast<PFN_lock>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_lock"));
+    g_describe = reinterpret_cast<PFN_describe>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_describe"));
     g_ok = g_getHwb && g_lockPlanes && g_unlock;
     if (!g_ok) {
         LOGE("bufferlock: missing symbols (getHwb=%p lockPlanes=%p unlock=%p) - "
@@ -90,11 +105,14 @@ bool bufferlock_init()
         "_ZN7android19GraphicBufferMapper6unlockEPK13native_handle"
         "PNS_4base14unique_fd_implINS4_13DefaultCloserEEE"));
 
-    g_ycbcrOk = g_gbmSlot && g_lockYCbCr && g_mapperUnlock;
-    LOGI("bufferlock: android_ycbcr fallback %s (slot=%p lock=%p unlock=%p)",
+    g_mapperUnlockSync = reinterpret_cast<PFN_mapperUnlockSync>(dlsym(RTLD_DEFAULT,
+        "_ZN7android19GraphicBufferMapper6unlockEPK13native_handle"));
+
+    g_ycbcrOk = g_gbmSlot && g_lockYCbCr && (g_mapperUnlock || g_mapperUnlockSync);
+    LOGI("bufferlock: android_ycbcr fallback %s (slot=%p lock=%p unlock=%p unlockSync=%p)",
          g_ycbcrOk ? "available" : "UNAVAILABLE - IMPLEMENTATION_DEFINED will pass through",
          reinterpret_cast<void*>(g_gbmSlot), reinterpret_cast<void*>(g_lockYCbCr),
-         reinterpret_cast<void*>(g_mapperUnlock));
+         reinterpret_cast<void*>(g_mapperUnlock), reinterpret_cast<void*>(g_mapperUnlockSync));
     return g_ok;
 }
 
@@ -180,7 +198,7 @@ bool bufferlock_acquire_handle(const void* nativeHandle, int32_t width, int32_t 
     if (rc != 0) return false;
 
     if (!yc.y || !yc.cb || !yc.cr || !yc.ystride || !yc.cstride || !yc.chroma_step) {
-        g_mapperUnlock(gbm, nativeHandle, nullptr);
+        mapper_unlock(gbm, nativeHandle);
         return false;
     }
 
@@ -199,8 +217,7 @@ void bufferlock_release(LockedBuffer* b)
     if (!b) return;
 
     if (b->nativeHandle) {
-        // A null outFence makes the mapper wait on and close the release fence itself.
-        g_mapperUnlock(*g_gbmSlot, b->nativeHandle, nullptr);
+        mapper_unlock(*g_gbmSlot, b->nativeHandle);
         b->nativeHandle = nullptr;
         return;
     }
@@ -214,6 +231,34 @@ void bufferlock_release(LockedBuffer* b)
     if (releaseFence >= 0) close(releaseFence);
 
     b->handle = nullptr;
+}
+
+bool bufferlock_acquire_blob(void* anwBuffer, int32_t fenceFd, LockedBlob* out)
+{
+    if (!g_ok || !g_lockBlob || !g_describe || !anwBuffer || !out) return false;
+    AHardwareBuffer* ahb = g_getHwb(anwBuffer);
+    if (!ahb) return false;
+    AHardwareBuffer_Desc desc{};
+    g_describe(ahb, &desc);
+    if (desc.format != AHARDWAREBUFFER_FORMAT_BLOB || desc.height != 1 || desc.layers != 1 ||
+        desc.width < 8 || desc.width > 64u * 1024 * 1024 ||
+        (desc.usage & AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT)) return false;
+    const int fence = fenceFd >= 0 ? dup(fenceFd) : -1;
+    if (fenceFd >= 0 && fence < 0) return false;
+    void* data = nullptr;
+    if (g_lockBlob(ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                       AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, fence, nullptr, &data)) return false;
+    if (!data) { g_unlock(ahb, nullptr); return false; }
+    *out = {ahb, static_cast<uint8_t*>(data), desc.width};
+    return true;
+}
+
+void bufferlock_release_blob(LockedBlob* b)
+{
+    if (!b || !b->handle) return;
+    // Null out-fence requests synchronous completion before returning to camera.
+    g_unlock(static_cast<AHardwareBuffer*>(b->handle), nullptr);
+    *b = {};
 }
 
 }  // namespace recam
